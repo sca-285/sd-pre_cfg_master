@@ -3,7 +3,14 @@ import math
 import gradio as gr
 import torch
 
-from modules import scripts
+from modules import script_callbacks, scripts
+
+from lib_pcf_conductor import conductor, observe
+
+# Guidance Conductor only watches: these record which extension installs
+# which hook, and count model passes per step. Nothing they add changes a result.
+observe.install_recorders()
+script_callbacks.on_cfg_denoiser(observe.on_cfg_denoiser)
 
 LOG_PREFIX = "[Pre-CFG Master]"
 EPS = 1e-8
@@ -189,10 +196,21 @@ class PreCFGEngine:
         self.prev = [None, None]  # Difference mode
         self.history = [[], []]  # Consensus mode
         self.color_warned = False
+        self.trace = {}  # sampling step -> labels of the modules applied (shown by the Conductor)
+        sharp = cfg["sharp_mode"]
+        mean = "+".join(x for x, on in (("pre", cfg["en_mean_pre"]), ("post", cfg["en_mean_post"])) if on)
+        self.labels = {"color": "Latent Color", "var": "Variable Scale",
+                       "sharp": f"Sharpening ({sharp})", "mean": f"Mean ({mean})"}
 
         self.in_mean = sigma_window(cfg["mean_start"], cfg["mean_end"])
         self.in_sharp = sigma_window(cfg["sharp_start"], cfg["sharp_end"])
         self.in_color = sigma_window(cfg["col_start"], cfg["col_end"])
+
+    def _mark(self, module):
+        observer = observe.ACTIVE[0]
+        step = observer.step if observer is not None else self.calls
+        self.trace.setdefault(step, set()).add(self.labels[module])
+
 
     @staticmethod
     def targets(target, has_uncond):
@@ -221,6 +239,7 @@ class PreCFGEngine:
             if out[0].shape[1] == 4:
                 for i in self.targets(c["color_target"], has_uncond):
                     out[i] = color_shift(out[i], c["col_r"], c["col_g"], c["col_b"])
+                self._mark("color")
             elif not self.color_warned:
                 self.color_warned = True
                 print(f"{LOG_PREFIX} Latent Color needs a 4-channel latent (SD1.x / SDXL), "
@@ -235,6 +254,7 @@ class PreCFGEngine:
             mult = c["var_start"] * (1.0 - prog) + c["var_end"] * prog
             out[0] = out[0] * mult
             out[1] = out[1] * mult
+            self._mark("var")
 
         # ---------- 3. Sharpening ----------
         mode = c["sharp_mode"]
@@ -245,11 +265,13 @@ class PreCFGEngine:
         elif mode == "Exponentiate" and self.in_sharp(sigma):
             for i in self.targets(c["sharp_target"], has_uncond):
                 out[i] = normalized_pow(out[i], c["exp_scale"])
+            self._mark("sharp")
 
         # ---------- 4. Mean (pre) ----------
         if c["en_mean_pre"] and self.in_mean(sigma):
             for i in range(2 if has_uncond else 1):
                 out[i] = subtract_mean(out[i], c["mean_per_channel"])
+            self._mark("mean")
 
         new_cond = out[0].to(dtype)
         new_uncond = out[1].to(dtype) if has_uncond else uncond
@@ -264,6 +286,7 @@ class PreCFGEngine:
                 prev = self.prev[i]
                 if prev is not None and prev.shape == out[i].shape:
                     out[i] = normalize_adjust(out[i], prev, c["sharp_scale"])
+                    self._mark("sharp")
         self.prev[0] = out[0].clone()
         if has_uncond:
             self.prev[1] = out[1].clone()
@@ -289,6 +312,7 @@ class PreCFGEngine:
             consensus, score = euclidean_weights(torch.stack(hist))
             consensus = consensus * out[i].norm()
             out[i] = normalize_adjust(out[i], consensus, score * c["sharp_scale"])
+            self._mark("sharp")
 
     # -------- post-CFG --------
     @torch.no_grad()
@@ -296,6 +320,7 @@ class PreCFGEngine:
         denoised = args["denoised"]
         sigma = float(args["sigma"].reshape(-1)[0])
         if self.cfg["en_mean_post"] and self.in_mean(sigma):
+            self._mark("mean")
             return subtract_mean(denoised, self.cfg["mean_per_channel"])
         return denoised
 
@@ -363,7 +388,9 @@ ARG_NAMES = [
     "en_var", "var_prop", "var_start", "var_end",
     "sharp_mode", "sharp_target", "sharp_scale", "exp_scale", "sharp_start", "sharp_end",
     "en_mean_pre", "en_mean_post", "mean_per_channel", "mean_start", "mean_end",
+    "conductor_watch",
 ]
+PCF_ARGS = len(ARG_NAMES) - 1  # the Pre-CFG modules; the Conductor's switch comes last
 
 # Infotext key per argument, grouped by the switch that makes them meaningful.
 INFOTEXT_GROUPS = {
@@ -433,63 +460,77 @@ class MasterPreCFGScript(scripts.Script):
         # listed emoji, and gradio 4 renders accordion headers as buttons.
         with gr.Accordion("Advanced Model Patches (Pre-CFG)", open=False,
                           elem_id=self.elem_id("pcm_root")):
+            tab = "img2img" if is_img2img else "txt2img"
+            with gr.Tabs(elem_id=self.elem_id("pcm_tabs")):
+                # The Conductor only reads settings and the last run; see lib_pcf_conductor.
+                with gr.Tab("Conductor", elem_id=self.elem_id("pcm_tab_conductor")):
+                    gr.Markdown("Which extension acts on which step, how many model passes each step costs, "
+                                "and where two extensions clash. It only watches; images are not changed.")
+                    with gr.Row():
+                        refresh = gr.Button("Refresh Conductor", elem_id=self.elem_id("pcm_conductor_refresh"))
+                        conductor_watch = gr.Checkbox(label="Watch on Generate", value=True,
+                                                      elem_id=self.elem_id("pcm_conductor_watch"))
+                    report = gr.HTML(conductor.render.note("Press Refresh for the estimate; after a Generate, "
+                                                           "press it again for the measured run."),
+                                     elem_id=self.elem_id("pcm_conductor_report"))
+                with gr.Tab("Modules", elem_id=self.elem_id("pcm_tab_modules")):
 
-            with gr.Group(elem_id=self.elem_id("pcm_color")):
-                e = eid("color")
-                _block_title("Latent Color", "steers RGB inside a 4-channel latent (SDXL / SD1.x)")
-                with gr.Row():
-                    en_color = gr.Checkbox(label="Enable color", value=False, elem_id=e("enable"))
-                    color_target = gr.Dropdown(TARGETS, value="both", label="Color apply to", elem_id=e("target"))
-                # One row even in narrow columns: style.css shrinks these sliders' number boxes.
-                with gr.Row():
-                    col_r = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Red", elem_id=e("r"), elem_classes=["pcm-rgb"])
-                    col_g = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Green", elem_id=e("g"), elem_classes=["pcm-rgb"])
-                    col_b = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Blue", elem_id=e("b"), elem_classes=["pcm-rgb"])
-                col_start, col_end = _sigma_range(e, "Color", 15.0, 0.0)
+                    with gr.Group(elem_id=self.elem_id("pcm_color")):
+                        e = eid("color")
+                        _block_title("Latent Color", "steers RGB inside a 4-channel latent (SDXL / SD1.x)")
+                        with gr.Row():
+                            en_color = gr.Checkbox(label="Enable color", value=False, elem_id=e("enable"))
+                            color_target = gr.Dropdown(TARGETS, value="both", label="Color apply to", elem_id=e("target"))
+                        # One row even in narrow columns: style.css shrinks these sliders' number boxes.
+                        with gr.Row():
+                            col_r = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Red", elem_id=e("r"), elem_classes=["pcm-rgb"])
+                            col_g = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Green", elem_id=e("g"), elem_classes=["pcm-rgb"])
+                            col_b = gr.Slider(-2.0, 2.0, step=0.01, value=0.0, label="Blue", elem_id=e("b"), elem_classes=["pcm-rgb"])
+                        col_start, col_end = _sigma_range(e, "Color", 15.0, 0.0)
 
-            with gr.Group(elem_id=self.elem_id("pcm_var")):
-                e = eid("var")
-                _block_title("Variable Scale", "multiplies cond and uncond as sampling progresses (CFG > 1)")
-                with gr.Row():
-                    en_var = gr.Checkbox(label="Enable var. scale", value=False, elem_id=e("enable"))
-                    var_prop = gr.Dropdown(VAR_MODES, value="sigma", label="Progress measured by", elem_id=e("mode"))
-                with gr.Row():
-                    var_start = gr.Slider(0.0, 10.0, step=0.01, value=1.50, label="Start mult.", elem_id=e("start"))
-                    var_end = gr.Slider(0.0, 10.0, step=0.01, value=1.00, label="End mult.", elem_id=e("end"))
+                    with gr.Group(elem_id=self.elem_id("pcm_var")):
+                        e = eid("var")
+                        _block_title("Variable Scale", "multiplies cond and uncond as sampling progresses (CFG > 1)")
+                        with gr.Row():
+                            en_var = gr.Checkbox(label="Enable var. scale", value=False, elem_id=e("enable"))
+                            var_prop = gr.Dropdown(VAR_MODES, value="sigma", label="Progress measured by", elem_id=e("mode"))
+                        with gr.Row():
+                            var_start = gr.Slider(0.0, 10.0, step=0.01, value=1.50, label="Start mult.", elem_id=e("start"))
+                            var_end = gr.Slider(0.0, 10.0, step=0.01, value=1.00, label="End mult.", elem_id=e("end"))
 
-            with gr.Group(elem_id=self.elem_id("pcm_sharp")):
-                e = eid("sharp")
-                _block_title("Cond Sharpening", "Difference: away from the last step, Consensus: toward recent steps, "
-                                                "Exponentiate: power on magnitudes")
-                with gr.Row():
-                    sharp_mode = gr.Dropdown(SHARP_MODES, value="Disabled", label="Sharpening mode", elem_id=e("mode"))
-                    sharp_target = gr.Dropdown(TARGETS, value="both", label="Sharpen apply to", elem_id=e("target"))
-                with gr.Row():
-                    sharp_scale = gr.Slider(-10.0, 10.0, step=0.01, value=0.15, label="Sharpen scale",
-                                            visible=False, elem_id=e("scale"))
-                    exp_scale = gr.Slider(0.0, 10.0, step=0.01, value=1.05, label="Sharpen exponent",
-                                          visible=False, elem_id=e("exp"))
-                sharp_start, sharp_end = _sigma_range(e, "Sharp", 15.0, 1.0)
+                    with gr.Group(elem_id=self.elem_id("pcm_sharp")):
+                        e = eid("sharp")
+                        _block_title("Cond Sharpening", "Difference: away from the last step, Consensus: toward recent steps, "
+                                                        "Exponentiate: power on magnitudes")
+                        with gr.Row():
+                            sharp_mode = gr.Dropdown(SHARP_MODES, value="Disabled", label="Sharpening mode", elem_id=e("mode"))
+                            sharp_target = gr.Dropdown(TARGETS, value="both", label="Sharpen apply to", elem_id=e("target"))
+                        with gr.Row():
+                            sharp_scale = gr.Slider(-10.0, 10.0, step=0.01, value=0.15, label="Sharpen scale",
+                                                    visible=False, elem_id=e("scale"))
+                            exp_scale = gr.Slider(0.0, 10.0, step=0.01, value=1.05, label="Sharpen exponent",
+                                                  visible=False, elem_id=e("exp"))
+                        sharp_start, sharp_end = _sigma_range(e, "Sharp", 15.0, 1.0)
 
-                sharp_mode.change(
-                    fn=lambda m: (gr.update(visible=m in ("Difference", "Consensus")),
-                                  gr.update(visible=m == "Exponentiate")),
-                    inputs=[sharp_mode],
-                    outputs=[sharp_scale, exp_scale],
-                    show_progress=False,
-                )
+                        sharp_mode.change(
+                            fn=lambda m: (gr.update(visible=m in ("Difference", "Consensus")),
+                                          gr.update(visible=m == "Exponentiate")),
+                            inputs=[sharp_mode],
+                            outputs=[sharp_scale, exp_scale],
+                            show_progress=False,
+                        )
 
-            with gr.Group(elem_id=self.elem_id("pcm_mean")):
-                e = eid("mean")
-                _block_title("Mean Normalization", "subtracts the mean of cond / uncond (pre) or of the CFG result (post)")
-                with gr.Row():
-                    en_mean_pre = gr.Checkbox(label="Pre-CFG", value=False, elem_id=e("pre"), min_width=100)
-                    en_mean_post = gr.Checkbox(label="Post-CFG", value=False, elem_id=e("post"), min_width=100)
-                    mean_per_channel = gr.Checkbox(label="Per channel", value=False, elem_id=e("per_channel"), min_width=100)
-                mean_start, mean_end = _sigma_range(e, "Mean", 15.0, 0.0)
+                    with gr.Group(elem_id=self.elem_id("pcm_mean")):
+                        e = eid("mean")
+                        _block_title("Mean Normalization", "subtracts the mean of cond / uncond (pre) or of the CFG result (post)")
+                        with gr.Row():
+                            en_mean_pre = gr.Checkbox(label="Pre-CFG", value=False, elem_id=e("pre"), min_width=100)
+                            en_mean_post = gr.Checkbox(label="Post-CFG", value=False, elem_id=e("post"), min_width=100)
+                            mean_per_channel = gr.Checkbox(label="Per channel", value=False, elem_id=e("per_channel"), min_width=100)
+                        mean_start, mean_end = _sigma_range(e, "Mean", 15.0, 0.0)
 
-            apply_hr = gr.Checkbox(label="Also apply during Hires. fix pass", value=True,
-                                   elem_id=self.elem_id("pcm_apply_hr"))
+                    apply_hr = gr.Checkbox(label="Also apply during Hires. fix pass", value=True,
+                                           elem_id=self.elem_id("pcm_apply_hr"))
 
         components = [
             apply_hr,
@@ -497,8 +538,13 @@ class MasterPreCFGScript(scripts.Script):
             en_var, var_prop, var_start, var_end,
             sharp_mode, sharp_target, sharp_scale, exp_scale, sharp_start, sharp_end,
             en_mean_pre, en_mean_post, mean_per_channel, mean_start, mean_end,
+            conductor_watch,
         ]
         by_name = dict(zip(ARG_NAMES, components))
+        self._wiring = {"tab": tab, "button": refresh, "report": report, "pcf": components[:PCF_ARGS],
+                        "wired": False}
+        self._capture.setdefault(tab, {})
+        self._try_wire(tab)
 
         # Pasting a prompt that has no Pre-CFG keys switches every module off
         # instead of leaving whatever was enabled before.
@@ -521,13 +567,16 @@ class MasterPreCFGScript(scripts.Script):
 
     @staticmethod
     def _config(args):
+        if len(args) == PCF_ARGS:          # API callers from before the Conductor
+            args = tuple(args) + (True,)
         if len(args) != len(ARG_NAMES):
             return None
         cfg = dict(zip(ARG_NAMES, args))
         for name in ("col_r", "col_g", "col_b", "col_start", "col_end", "var_start", "var_end",
                      "sharp_scale", "exp_scale", "sharp_start", "sharp_end", "mean_start", "mean_end"):
             cfg[name] = float(cfg[name])
-        for name in ("apply_hr", "en_color", "en_var", "en_mean_pre", "en_mean_post", "mean_per_channel"):
+        for name in ("apply_hr", "en_color", "en_var", "en_mean_pre", "en_mean_post", "mean_per_channel",
+                     "conductor_watch"):
             cfg[name] = bool(cfg[name])
         if cfg["sharp_mode"] not in SHARP_MODES:
             cfg["sharp_mode"] = "Disabled"
@@ -564,27 +613,132 @@ class MasterPreCFGScript(scripts.Script):
         # forge_objects_after_applying_lora right before sampling, which throws
         # away a unet patched any earlier. It also runs again for Hires. fix.
         cfg = self._config(args)
-        if cfg is None or not self._active(cfg):
+        if cfg is None:
             return
-        if getattr(p, "is_hr_pass", False) and not cfg["apply_hr"]:
+        gen = conductor.CURRENT.get(conductor.tab_of(p)) if cfg["conductor_watch"] else None
+        hr_skip = getattr(p, "is_hr_pass", False) and not cfg["apply_hr"]
+        use_pcf = self._active(cfg) and not hr_skip
+        if gen is None and not use_pcf:
             return
 
         forge_objects = getattr(p.sd_model, "forge_objects", None)
         unet = getattr(forge_objects, "unet", None)
         if unet is None or not hasattr(unet, "set_model_sampler_pre_cfg_function"):
-            print(f"{LOG_PREFIX} not a Forge / reForge / Forge Neo model - skipped.")
+            if use_pcf:
+                print(f"{LOG_PREFIX} not a Forge / reForge / Forge Neo model - skipped.")
             return
 
         unet = unet.clone()
-        engine = PreCFGEngine(cfg, SigmaSchedule(resolve_sampling(unet)))
+        if gen is not None:
+            try:
+                gen.new_pass(p).attach(unet)
+            except Exception as e:
+                print(f"{LOG_PREFIX} Conductor could not watch this pass: {e}")
 
-        needs_pre = (
-            cfg["en_color"] or cfg["en_var"] or cfg["sharp_mode"] != "Disabled" or cfg["en_mean_pre"]
-        )
-        if needs_pre:
-            unet.set_model_sampler_pre_cfg_function(engine.hook)
-        if cfg["en_mean_post"]:
-            # Same dict contract on all three backends.
-            unet.set_model_sampler_post_cfg_function(engine.post_cfg)
+        if use_pcf:
+            engine = PreCFGEngine(cfg, SigmaSchedule(resolve_sampling(unet)))
+            if gen is not None:
+                gen.pcf_trace[len(gen.passes) - 1] = engine.trace
+
+            needs_pre = (
+                cfg["en_color"] or cfg["en_var"] or cfg["sharp_mode"] != "Disabled" or cfg["en_mean_pre"]
+            )
+            if needs_pre:
+                unet.set_model_sampler_pre_cfg_function(engine.hook)
+            if cfg["en_mean_post"]:
+                # Same dict contract on all three backends.
+                unet.set_model_sampler_post_cfg_function(engine.post_cfg)
 
         forge_objects.unet = unet
+
+    # ------------------------------------------------------------ Conductor
+    _capture = {}   # tab -> {elem_id: component}, filled by after_component
+
+    def before_process(self, p, *args):
+        cfg = self._config(args)
+        tab = conductor.tab_of(p)
+        conductor.CURRENT.pop(tab, None)
+        if cfg is None or not cfg["conductor_watch"]:
+            return
+        observe.reset_log()
+        steer = None
+        try:
+            script = conductor.steer_script(p.scripts)
+            if script is not None:
+                steer = conductor.steer_settings_from_args(p.script_args[script.args_from:script.args_to])
+        except Exception:
+            steer = None
+        pcf = cfg if self._active(cfg) else None
+        conductor.CURRENT[tab] = conductor.Generation(tab, p, pcf, steer)
+
+    def postprocess(self, p, processed, *args):
+        tab = conductor.tab_of(p)
+        gen = conductor.CURRENT.pop(tab, None)
+        if gen is not None:
+            gen.finish()
+            observe.LAST[tab] = gen
+            gen.log = list(observe.LOG)
+
+    def after_component(self, component, **kwargs):
+        elem_id = getattr(component, "elem_id", None) or kwargs.get("elem_id")
+        if not elem_id:
+            return
+        for tab in ("txt2img", "img2img"):
+            if elem_id.startswith(tab + "_"):
+                self._capture.setdefault(tab, {})[elem_id] = component
+                if getattr(self, "_wiring", None) and self._wiring["tab"] == tab:
+                    self._try_wire(tab)
+                return
+
+    def _try_wire(self, tab):
+        """Hook the refresh button up once every input it reads exists. The
+        steps / CFG sliders and Steer's controls may be built before or after
+        this script's UI, so this runs from ui() and from after_component."""
+        w = getattr(self, "_wiring", None)
+        if not w or w["wired"] or w["tab"] != tab:
+            return
+        got = self._capture.get(tab, {})
+        basics = [f"{tab}_steps", f"{tab}_cfg_scale"]
+        if any(b not in got for b in basics):
+            return
+        steer_controls = []
+        if conductor.steer_settings_module() is not None:
+            runner = getattr(scripts, "scripts_img2img" if tab == "img2img" else "scripts_txt2img", None)
+            steer = conductor.steer_script(runner)
+            if steer is not None:
+                controls = getattr(steer, "controls", None)
+                if not controls:
+                    return  # Steer's UI comes later; try again from after_component
+                steer_controls = list(controls)
+        w["wired"] = True
+        runner = getattr(scripts, "scripts_img2img" if tab == "img2img" else "scripts_txt2img", None)
+        switches = conductor.switch_controls(runner)
+        sizes = [x for x in (f"{tab}_width", f"{tab}_height") if x in got]
+        inputs = ([got[b] for b in basics] + [got[x] for x in sizes] + list(w["pcf"]) + steer_controls
+                  + [c for _, c in switches])
+        n_sizes, n_pcf, n_steer = len(sizes), len(w["pcf"]), len(steer_controls)
+        switch_roles = [r for r, _ in switches]
+
+        def refresh(*values):
+            values = list(values)
+            steps, cfg_scale = values[0], values[1]
+            size = values[2:2 + n_sizes] + [1024, 1024][n_sizes:]
+            pcf_values = values[2 + n_sizes:2 + n_sizes + n_pcf]
+            steer_values = values[2 + n_sizes + n_pcf:2 + n_sizes + n_pcf + n_steer]
+            switch_values = values[2 + n_sizes + n_pcf + n_steer:]
+            try:
+                pcf = self._config(tuple(pcf_values) + (True,))
+                pcf = pcf if pcf and self._active(pcf) else None
+                steer = conductor.steer_settings_from_args(steer_values) if steer_values else None
+                on = {}
+                for role, value in zip(switch_roles, switch_values):
+                    on[role] = on.get(role, False) or bool(value)
+                html = conductor.estimate_html(tab, steps, cfg_scale, size[0], size[1], pcf, steer, on)
+            except Exception as e:
+                html = conductor.render.note(f"Could not estimate: {type(e).__name__}: {e}")
+            return html + conductor.last_run_html(tab)
+
+        try:
+            w["button"].click(fn=refresh, inputs=inputs, outputs=[w["report"]], show_progress=False)
+        except Exception as e:  # never break the WebUI's UI over the Conductor
+            print(f"{LOG_PREFIX} Conductor button not connected: {e}")
