@@ -47,7 +47,7 @@ The panel opens on a **Conductor** tab; the four modules above live in the **Mod
 - A CFG function that one extension installed and another replaced is reported by name: the WebUI keeps only the last one.
 - Unchecking **Watch on Generate** turns the watching off. While it is on, it adds an identity post-CFG hook and a forward pre-hook on the diffusion model for the run, and records calls to the model patcher's `set_model_*` methods.
 
-The clash table includes cases checked on Forge Neo with a small UNet (Latent Modifier or Dynamic Thresholding with Steer, Speed Cache or Spectrum with Steer's extra passes, Skimmed CFG's reForge build on Neo) and cases only read from code, marked as such.
+The clash table includes cases checked on Forge Neo with a small UNet (Latent Modifier or Dynamic Thresholding with Steer, Speed Cache or Spectrum with Steer's extra passes, Skimmed CFG's reForge build on Neo) and cases only read from code, marked as such. The Speed Cache warning only shows for Speed Cache builds from before 23 Dec 2026, which served guidance extra passes from the cache; newer builds run them in full.
 
 ## Compatibility and limitations
 

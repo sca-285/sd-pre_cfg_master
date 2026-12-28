@@ -184,17 +184,27 @@ def settings_conflicts(ctx):
                     if_on("Dynamic Thresholding", "Dynamic Thresholding stops working: Steer installs its CFG function later and replaces it."),
                     "tested"))
     if _has(roles, "speed_cache"):
-        if "PAG" in extras:
-            out.append((RED, "Speed Cache + Steer PAG",
-                        if_on("Speed Cache", "PAG's extra pass is served from the cache, so PAG has no effect, "
-                              "at CFG 1 or when the positive and negative prompts differ in length."), "tested"))
-        rest = [m for m in extras if m != "PAG"]
-        if rest:
-            out.append((AMBER, f"Speed Cache + Steer {', '.join(rest)}",
-                        "May be hit like PAG: the extra passes served from the cache.", "from code"))
-        if _has(roles, "sega"):
-            out.append((AMBER, "Speed Cache + Lewd Anatomy",
-                        "May be hit like PAG: SEGA's concept passes served from the cache.", "from code"))
+        # Speed Cache served a guidance extension's extra pass from its cache
+        # until 23 Dec 2026 (sd-webui-speed-cache 5b999ed, Session.claim); the
+        # fixed build runs every repeat call in a step in full.
+        fixed = ctx.get("speed_cache_fixed")
+        passes = [m for m in extras] + (["Lewd Anatomy"] if _has(roles, "sega") else [])
+        if fixed is False:
+            if "PAG" in extras:
+                out.append((RED, "Speed Cache + Steer PAG",
+                            if_on("Speed Cache", "PAG's extra pass is served from the cache, so PAG has no effect, "
+                                  "at CFG 1 or when the positive and negative prompts differ in length. "
+                                  "Update Speed Cache (fixed 23 Dec 2026)."), "tested"))
+            rest = [m for m in passes if m != "PAG"]
+            if rest:
+                out.append((AMBER, f"Speed Cache + {', '.join(rest)}",
+                            "May be hit like PAG: the extra passes are served from the cache. "
+                            "Update Speed Cache (fixed 23 Dec 2026).", "from code"))
+        elif fixed is None and passes:
+            out.append((AMBER, f"Speed Cache + {', '.join(passes)}",
+                        "Speed Cache builds before 23 Dec 2026 serve guidance extra passes from the cache, so "
+                        "PAG and similar have no effect. This build could not be checked; update it if unsure.",
+                        "tested on the old build"))
     if extras and _has(roles, "spectrum"):
         out.append((RED, f"Spectrum + Steer {', '.join(extras)}",
                     if_on("Spectrum", "Spectrum counts the extra passes as steps; its result is off by 3.6 to 4.5 times "

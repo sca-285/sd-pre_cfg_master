@@ -77,6 +77,17 @@ def model_info(sd_model=None):
     return info
 
 
+def speed_cache_fixed():
+    """True when the loaded Speed Cache runs repeat calls in a step in full
+    (sd-webui-speed-cache 5b999ed, 23 Dec 2026), False for an older build,
+    None when Speed Cache's code isn't loaded."""
+    core = sys.modules.get("lib_speedcache.core")
+    if core is None:
+        return None
+    session = getattr(core, "Session", None)
+    return bool(getattr(core, "BYPASS", None) or (session is not None and hasattr(session, "claim")))
+
+
 # ------------------------------------------------------------------ Steer's settings
 def steer_settings_module():
     return sys.modules.get("lib_steer.settings")
@@ -143,7 +154,8 @@ def estimate_html(tab, steps, cfg, width, height, pcf, steer, switches=None):
     known_on = {r for r, on in switches.items() if on}
     roles = {r for _, _, r in exts} - known_off
     ctx = dict(host=host, cfg=cfg, flow=info["flow"], unet=info["unet"], roles=roles, steer=steer,
-               steer_active=active, pcf=pcf, channels=info["channels"], known_on=known_on)
+               steer_active=active, pcf=pcf, channels=info["channels"], known_on=known_on,
+               speed_cache_fixed=speed_cache_fixed())
     found = E.settings_conflicts(ctx)
 
     plain = steps * base
@@ -249,7 +261,8 @@ class Generation:
         for table in (chain.get("replace") or {}).values():
             live_roles |= {o.get("role") for _, o in table}
         ctx = dict(host=self.host, cfg=cfg, flow=self.info["flow"], unet=self.info["unet"], roles=live_roles,
-                   steer=self.steer, steer_active=active, pcf=self.pcf, channels=self.info["channels"], live=True)
+                   steer=self.steer, steer_active=active, pcf=self.pcf, channels=self.info["channels"], live=True,
+                   speed_cache_fixed=speed_cache_fixed())
         found = E.settings_conflicts(ctx) + E.run_conflicts(rep, log, self.steer, cfg)
         short = E.expected_vs_measured(lo, steps)
         if short and active:
