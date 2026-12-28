@@ -246,6 +246,21 @@ est = conductor.estimate_html("txt2img", N, 5.0, 96, 128, None, gens["Steer FDG 
 ok("estimate: PAG run is 3 passes x steps", f"≈ {3 * N} model passes" in est)
 ok("estimate: no conflicts claimed without other extensions", "No conflicts" in est or "Latent Modifier" in est)
 
+# ------------------------------------------------------------ Speed Cache warning follows its version
+pag_s = gens["Steer FDG + APG + PAG"].steer
+base_ctx = dict(host="neo", cfg=5.0, flow=False, unet=True, roles={"speed_cache", "steer"}, steer=pag_s,
+                steer_active=E.steer_active(pag_s, 5.0), pcf=None, channels=4, live=True)
+pairs = lambda fixed: [c[1] for c in E.settings_conflicts(dict(base_ctx, speed_cache_fixed=fixed))]
+ok("Speed Cache fixed build: no PAG warning", not any("Speed Cache" in p for p in pairs(True)), pairs(True))
+ok("Speed Cache old build: PAG flagged", "Speed Cache + Steer PAG" in pairs(False), pairs(False))
+ok("Speed Cache build unknown: one caution", sum("Speed Cache" in p for p in pairs(None)) == 1, pairs(None))
+fake_core = types.ModuleType("lib_speedcache.core")
+sys.modules["lib_speedcache.core"] = fake_core
+ok("old Speed Cache code detected as old", conductor.speed_cache_fixed() is False)
+fake_core.BYPASS = "speed_cache_bypass"
+ok("fixed Speed Cache code detected as fixed", conductor.speed_cache_fixed() is True)
+del sys.modules["lib_speedcache.core"]
+
 import os  # noqa: E402
 dump = os.environ.get("PCF_DUMP_HTML")
 if dump:
