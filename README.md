@@ -17,6 +17,8 @@ The controls operate around classifier-free guidance (CFG) and can be limited to
 
 The modules have independent controls, targets and sampling ranges where applicable. The **Also apply during Hires. fix pass** option controls whether the adjustments are applied during the second pass.
 
+<img src="docs/modules.webp" width="560" alt="The Modules tab with the four modules">
+
 ## Install
 
 1. Copy this folder into your WebUI's `extensions/` directory, keeping the folder name `sd-pre_cfg_master`.
@@ -37,6 +39,8 @@ There is no universal preset that works across checkpoints. The same setting can
 ## Guidance Conductor
 
 The panel opens on a **Conductor** tab; the four modules above live in the **Modules** tab. The Conductor only watches: it changes no result (checked bit for bit in the tests).
+
+<img src="docs/conductor.webp" width="560" alt="The Conductor tab: the estimated timeline with two modules and Steer active">
 
 - **Refresh Conductor** reads the current Steps, CFG, size, this extension's settings and, when installed, Steer's settings. It shows the expected model passes per step, a step timeline of what is active, and known clashes between extensions.
 - After a Generate, the same button also shows the **last run as measured**: model passes per step (forward calls of the diffusion model, divided by the batch), what Pre-CFG really applied on each step, the hook chain that was on the model when sampling started (CFG function and what it wraps, pre/post-CFG hooks, model wrappers, attention patches), and the order in which extensions installed them.
